@@ -1,0 +1,361 @@
+name: Release .mcaddon
+
+# Push a tag such as v1.2.0 and this workflow strips junk files, validates every
+# manifest.json, builds one .mcaddon, attaches it to a GitHub Release and (optionally)
+# tells Discord. Nothing secret lives in this file: webhooks come from repository secrets.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write   # needed to create the release
+
+env:
+  # --- settings you may want to edit -------------------------------------------------
+  ADDON_NAME: ''              # file name prefix. Empty = repository name. Match "{name}" in the web app.
+  FILE_TEMPLATE: '{name}-v{version}.mcaddon' # output file name. Tokens: {name} {version} {tag} {date}. Match the web app's Filename template.
+  PACK_ROOTS: ''              # folders holding packs (comma or newline separated). Empty = auto-detect manifest.json
+  EXTRA_EXCLUDE: ''           # extra patterns to leave out, one per line, e.g. "*.blend"
+  STRICT_VERSION_MATCH: 'false' # 'true' fails the build when a pack version differs from the tag
+  # -----------------------------------------------------------------------------------
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Strip junk, validate manifests, build .mcaddon
+        id: build
+        run: |
+          python3 - <<'PY'
+          import fnmatch, hashlib, json, os, re, struct, subprocess, sys, zipfile, zlib
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          tag = os.environ['GITHUB_REF_NAME']
+          addon = (os.environ.get('ADDON_NAME') or repo.split('/')[-1]).strip()
+          strict = os.environ.get('STRICT_VERSION_MATCH', 'false').lower() == 'true'
+          tag_version = re.sub(r'^[vV]', '', tag)
+
+          def safe(s):
+              s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '', s).strip()
+              return re.sub(r'\s+', '_', s).strip('.')
+
+          os.makedirs('dist', exist_ok=True)
+
+          # placeholder icon, replaced below if a pack has its own pack_icon.png
+          def placeholder_icon(path):
+              pal = [(134, 170, 247), (240, 162, 106), (61, 209, 180), (26, 42, 77)]
+              raw = b''
+              for y in range(64):
+                  raw += b'\x00'
+                  for x in range(64):
+                      bx, by = x // 8, y // 8
+                      raw += bytes(pal[(bx * 3 + by * 5 + (bx ^ by)) % 4]) + b'\xff'
+              def chunk(t, d):
+                  return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+              png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 64, 64, 8, 6, 0, 0, 0))
+                     + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
+              open(path, 'wb').write(png)
+          placeholder_icon('dist/pack_icon.png')
+
+          # ---------- lenient JSON (comments and trailing commas become warnings) ----------
+          def strip_comments(s):
+              out, i, n, removed = [], 0, len(s), False
+              while i < n:
+                  c = s[i]
+                  if c == '"':
+                      j = i + 1
+                      while j < n and s[j] != '"':
+                          j += 2 if s[j] == '\\' else 1
+                      out.append(s[i:j + 1]); i = j + 1
+                  elif s.startswith('//', i):
+                      removed = True
+                      while i < n and s[i] != '\n': i += 1
+                  elif s.startswith('/*', i):
+                      removed = True
+                      e = s.find('*/', i + 2); i = n if e < 0 else e + 2
+                  else:
+                      out.append(c); i += 1
+              return ''.join(out), removed
+
+          def strip_commas(s):
+              out, i, n, count = [], 0, len(s), 0
+              while i < n:
+                  c = s[i]
+                  if c == '"':
+                      j = i + 1
+                      while j < n and s[j] != '"':
+                          j += 2 if s[j] == '\\' else 1
+                      out.append(s[i:j + 1]); i = j + 1
+                  elif c == ',':
+                      j = i + 1
+                      while j < n and s[j].isspace(): j += 1
+                      if j < n and s[j] in '}]': count += 1
+                      else: out.append(c)
+                      i += 1
+                  else:
+                      out.append(c); i += 1
+              return ''.join(out), count
+
+          def parse_manifest(path):
+              text = open(path, encoding='utf-8-sig').read()
+              try:
+                  return json.loads(text), False
+              except ValueError:
+                  a, _ = strip_comments(text)
+                  b, _ = strip_commas(a)
+                  return json.loads(b), True
+
+          # ---------- find packs ----------
+          SKIP = {'.git', '.github', 'node_modules', 'dist', '__MACOSX'}
+          def discover():
+              explicit = [x.strip().rstrip('/') for x in re.split(r'[,\n]', os.environ.get('PACK_ROOTS', '')) if x.strip()]
+              if explicit:
+                  return [os.path.normpath(x) for x in explicit]
+              found = []
+              for dirpath, dirnames, filenames in os.walk('.'):
+                  dirnames[:] = sorted(d for d in dirnames if d not in SKIP)
+                  if 'manifest.json' in filenames:
+                      found.append(os.path.normpath(dirpath)); dirnames[:] = []
+              return sorted(found)
+
+          roots = discover()
+          if not roots:
+              print('::error::No manifest.json found. Put each pack in its own folder, or set PACK_ROOTS in the workflow.')
+              sys.exit(1)
+
+          # ---------- junk rules (same defaults as the web app) ----------
+          JUNK_SEG = {'.ds_store', 'thumbs.db', 'desktop.ini', '.git', '__macosx', '.gitignore', '.gitattributes', '.gitkeep'}
+          JUNK_EXT = ('.psd', '.aseprite', '.bak', '.tmp')
+          extra = [x.strip() for x in os.environ.get('EXTRA_EXCLUDE', '').splitlines() if x.strip() and not x.strip().startswith('#')]
+          def is_junk(rel):
+              segs = rel.split('/')
+              low = [s.lower() for s in segs]
+              if any(s in JUNK_SEG for s in low) or any(s.startswith('._') for s in segs): return True
+              if low[-1].endswith(JUNK_EXT): return True
+              for pat in extra:
+                  if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(segs[-1], pat) or any(fnmatch.fnmatch(s, pat) for s in segs): return True
+              return False
+
+          errors, warnings = [], []
+          def err(f, m): errors.append(m); print(f'::error file={f}::{m}')
+          def warn(f, m): warnings.append(m); print(f'::warning file={f}::{m}')
+
+          UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
+          def ver_ok(v, fv):
+              return (isinstance(v, list) and len(v) == 3 and all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in v)) or \
+                     (isinstance(fv, int) and fv >= 2 and isinstance(v, str) and re.match(r'^\d+\.\d+\.\d+([-+][\w.]+)?$', v) is not None)
+
+          packs, seen_uuids, folders_used = [], {}, set()
+          for root in roots:
+              mpath = os.path.join(root, 'manifest.json')
+              f = mpath.replace('\\', '/')
+              if not os.path.isfile(mpath):
+                  err(f, f'{root} has no manifest.json'); continue
+              try:
+                  m, loose = parse_manifest(mpath)
+              except ValueError as e:
+                  err(f, f'manifest.json is not valid JSON: {e}'); continue
+              if loose: warn(f, 'manifest.json has comments or trailing commas. Run Auto-Fix in the web app to clean it.')
+              if not isinstance(m, dict): err(f, 'manifest.json must hold a JSON object'); continue
+              fv = m.get('format_version')
+              if fv is None: err(f, 'format_version is missing')
+              h = m.get('header') if isinstance(m.get('header'), dict) else None
+              if h is None: err(f, 'header section is missing'); h = {}
+              if not isinstance(h.get('name'), str) or not h.get('name', '').strip(): err(f, 'header.name is missing')
+              if not isinstance(h.get('uuid'), str) or not UUID.match(h.get('uuid', '')): err(f, 'header.uuid is missing or not a valid UUID')
+              if not ver_ok(h.get('version'), fv): err(f, 'header.version must be three whole numbers like [1, 0, 0]')
+              mods = m.get('modules')
+              if not isinstance(mods, list) or not mods: err(f, 'modules is missing or empty'); mods = []
+              uuids = [('header', h.get('uuid'))]
+              for i, mod in enumerate(mods):
+                  if not isinstance(mod, dict): err(f, f'modules[{i}] must be an object'); continue
+                  if not isinstance(mod.get('type'), str): err(f, f'modules[{i}].type is missing')
+                  if not isinstance(mod.get('uuid'), str) or not UUID.match(mod.get('uuid', '')): err(f, f'modules[{i}].uuid is missing or not a valid UUID')
+                  if not ver_ok(mod.get('version'), fv): err(f, f'modules[{i}].version must be three whole numbers')
+                  uuids.append((f'modules[{i}]', mod.get('uuid')))
+              for where, u in uuids:
+                  if isinstance(u, str) and UUID.match(u):
+                      k = u.lower()
+                      if k in seen_uuids: err(f, f'{where} UUID {u} is already used by {seen_uuids[k]}. Every UUID must be unique')
+                      else: seen_uuids[k] = f'{f} {where}'
+              types = [str(x.get('type', '')).lower() for x in mods if isinstance(x, dict)]
+              kind = 'RP' if 'resources' in types else 'BP' if any(t in ('data', 'script', 'client_data') for t in types) else 'OTHER'
+              if kind == 'OTHER': warn(f, 'module type is not resources/data/script, which is what a .mcaddon holds')
+              if h.get('min_engine_version') is not None and not ver_ok(h.get('min_engine_version'), 1): warn(f, 'header.min_engine_version should be three whole numbers')
+              icon = os.path.join(root, 'pack_icon.png')
+              if not os.path.isfile(icon): warn(f, 'no pack_icon.png at the pack root')
+              base = addon if root == '.' else os.path.basename(root)
+              folder = safe(base) or 'pack'
+              n = 2
+              while folder.lower() in folders_used:
+                  folder = f'{safe(base)}_{n}'; n += 1
+              folders_used.add(folder.lower())
+              v = h.get('version')
+              vtxt = '.'.join(map(str, v)) if isinstance(v, list) else str(v)
+              packs.append(dict(root=root, folder=folder, kind=kind, name=str(h.get('name', folder)), version=vtxt, uuid=str(h.get('uuid', '')),
+                                deps=[d.get('uuid', '').lower() for d in (m.get('dependencies') or []) if isinstance(d, dict) and isinstance(d.get('uuid'), str)], icon=icon if os.path.isfile(icon) else ''))
+
+          known = {p['uuid'].lower() for p in packs}
+          for p in packs:
+              for d in p['deps']:
+                  if d not in known: warn(p['root'] + '/manifest.json', f'depends on {d[:8]}... which is not in this add-on')
+              if p['version'] != tag_version:
+                  (err if strict else warn)(p['root'] + '/manifest.json', f"pack version {p['version']} differs from tag {tag}")
+
+          if errors:
+              print(f'::error::{len(errors)} manifest problem(s). Nothing was released.')
+              sys.exit(1)
+
+          # ---------- build ----------
+          ts = int(subprocess.check_output(['git', 'log', '-1', '--format=%ct']).decode().strip() or 0)
+          import time
+          dt = time.gmtime(max(ts, 315532800))[:6]
+          PRECOMP = ('.png', '.jpg', '.jpeg', '.webp', '.ogg', '.oga', '.mp3', '.mp4', '.zip', '.mcpack', '.mcaddon', '.fsb')
+          main = next((p for p in packs if p['kind'] == 'BP'), packs[0])
+          version = main['version']
+          tpl = (os.environ.get('FILE_TEMPLATE') or '{name}-v{version}.mcaddon').strip()
+          tokens = dict(name=safe(addon) or 'addon', version=version, tag=tag, date=time.strftime('%Y%m%d', time.gmtime(max(ts, 315532800))))
+          stem = re.sub(r'\.mcaddon$', '', re.sub(r'\{(\w+)\}', lambda m: str(tokens.get(m.group(1), '')), tpl), flags=re.I)
+          out_name = (safe(stem) or 'addon') + '.mcaddon'
+          out_path = os.path.join('dist', out_name)
+          kept = excluded = ex_bytes = raw_bytes = 0
+          with zipfile.ZipFile(out_path, 'w') as z:
+              for p in packs:
+                  files = []
+                  for dirpath, dirnames, filenames in os.walk(p['root']):
+                      dirnames[:] = sorted(d for d in dirnames if not (p['root'] == '.' and d in SKIP))
+                      for fn in sorted(filenames):
+                          full = os.path.join(dirpath, fn)
+                          rel = os.path.relpath(full, p['root']).replace(os.sep, '/')
+                          files.append((rel, full))
+                  files.sort(key=lambda x: (x[0] != 'manifest.json', x[0]))
+                  for rel, full in files:
+                      if is_junk(rel):
+                          excluded += 1; ex_bytes += os.path.getsize(full); continue
+                      info = zipfile.ZipInfo(f"{p['folder']}/{rel}", date_time=dt)
+                      info.compress_type = zipfile.ZIP_STORED if rel.lower().endswith(PRECOMP) else zipfile.ZIP_DEFLATED
+                      info.external_attr = 0o644 << 16
+                      data = open(full, 'rb').read()
+                      z.writestr(info, data); kept += 1; raw_bytes += len(data)
+          size = os.path.getsize(out_path)
+          with zipfile.ZipFile(out_path) as z:
+              bad = z.testzip()
+              if bad: print(f'::error::archive check failed at {bad}'); sys.exit(1)
+
+          icon_src = next((p['icon'] for p in packs if p['icon']), '')
+          if icon_src:
+              open('dist/pack_icon.png', 'wb').write(open(icon_src, 'rb').read())
+
+          sha =hashlib.sha256(open(out_path, 'rb').read()).hexdigest()
+          def mb(n): return f'{n / 1048576:.2f} MB' if n >= 1048576 else f'{n / 1024:.1f} KB'
+          meta = dict(name=safe(addon) or 'addon', tag=tag, version=version, file=out_name, size=size, sha256=sha, files=kept,
+                      excluded=excluded, excluded_bytes=ex_bytes,
+                      packs=[{k: p[k] for k in ('kind', 'name', 'version', 'folder')} for p in packs], warnings=len(warnings))
+          json.dump(meta, open('dist/meta.json', 'w'), indent=2)
+
+          lines = [f'## {meta["name"]} {tag}', '', '| Type | Pack | Version | Folder |', '| --- | --- | --- | --- |']
+          lines += [f"| {p['kind']} | {p['name']} | {p['version']} | `{p['folder']}` |" for p in packs]
+          lines += ['', f'**File:** `{out_name}` ({mb(size)}, {kept} files)',
+                    f'**Left out:** {excluded} junk files ({mb(ex_bytes)})', f'**SHA-256:** `{sha}`', '',
+                    'Open the file with Minecraft Bedrock to import both packs.']
+          open('dist/notes.md', 'w').write('\n'.join(lines) + '\n')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as o:
+              o.write(f'file={out_name}\nversion={version}\nsize={size}\n')
+          print(f'Built {out_name}: {len(packs)} pack(s), {kept} files, {mb(size)}; left out {excluded} junk file(s); {len(warnings)} warning(s)')
+          PY
+
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FILE: dist/${{ steps.build.outputs.file }}
+        run: |
+          flags=""
+          case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$FILE" --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file dist/notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" "$FILE" --title "$GITHUB_REF_NAME" --notes-file dist/notes.md --verify-tag $flags
+          fi
+
+      - name: Notify Discord
+        if: always() && !cancelled()
+        continue-on-error: true
+        env:
+          STATE: ${{ job.status }}
+          WEBHOOK_OK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          WEBHOOK_FAIL: ${{ secrets.DISCORD_FAILURE_WEBHOOK_URL }}
+          ROLE_ID: ${{ secrets.DISCORD_ROLE_ID }}
+          BOT_NAME: ${{ vars.DISCORD_BOT_NAME }}
+          BOT_AVATAR: ${{ vars.DISCORD_BOT_AVATAR }}
+          PING_ROUTING: ${{ vars.DISCORD_PING_ROUTING }}   # both | success | failed | none (default both)
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+          ok = os.environ.get('STATE') == 'success'
+          hook = os.environ.get('WEBHOOK_OK') if ok else (os.environ.get('WEBHOOK_FAIL') or os.environ.get('WEBHOOK_OK'))
+          if not hook:
+              print('::notice::No Discord webhook secret is set, so no message was sent.'); sys.exit(0)
+          if not re.match(r'^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+$', hook):
+              print('::warning::The Discord webhook secret does not look like a webhook URL.'); sys.exit(0)
+          print('::add-mask::' + hook)
+
+          repo = os.environ['GITHUB_REPOSITORY']; tag = os.environ['GITHUB_REF_NAME']
+          run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{repo}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+          meta = json.load(open('dist/meta.json')) if os.path.exists('dist/meta.json') else {}
+          name = meta.get('name') or repo.split('/')[-1]
+          version = meta.get('version') or tag.lstrip('vV')
+          asset = f"https://github.com/{repo}/releases/download/{tag}/{meta['file']}" if meta.get('file') else ''
+          page = f'https://github.com/{repo}/releases/tag/{tag}'
+          state = 'success' if ok else 'failed'
+          routing = (os.environ.get('PING_ROUTING') or 'both').strip().lower()
+          role = re.sub(r'\D', '', os.environ.get('ROLE_ID') or '')
+          ping = bool(role) and routing in ('both', state)
+          def mb(n): return f'{n / 1048576:.2f} MB' if n >= 1048576 else f'{n / 1024:.1f} KB'
+
+          if ok:
+              fields = [{'name': 'Version', 'value': str(version), 'inline': True}, {'name': 'Size', 'value': mb(meta.get('size', 0)), 'inline': True},
+                        {'name': 'Files', 'value': str(meta.get('files', 0)), 'inline': True},
+                        {'name': 'Packs', 'value': '\n'.join(f"{p['kind']} · {p['name']} {p['version']}" for p in meta.get('packs', []))[:1000] or '-', 'inline': False}]
+              if meta.get('excluded'): fields.append({'name': 'Excluded', 'value': f"{meta['excluded']} files, {mb(meta.get('excluded_bytes', 0))} saved", 'inline': True})
+          else:
+              fields = [{'name': 'Tag', 'value': tag, 'inline': True}, {'name': 'Run', 'value': f'[Open the workflow run]({run_url})', 'inline': False}]
+
+          size = meta.get('size', 0)
+          path = os.path.join('dist', meta['file']) if meta.get('file') else ''
+          attach = ok and bool(path) and os.path.exists(path) and size <= 10 * 1024 * 1024
+          if ok:
+              if attach: fields.append({'name': 'File', 'value': meta['file'], 'inline': True})
+              else: fields.append({'name': 'File', 'value': f'Not attached ({mb(size)} is over the 10 MB limit). Use the download link.', 'inline': False})
+              fields.append({'name': 'Download', 'value': f"[{meta.get('file', 'release')}]({asset or page})", 'inline': False})
+          has_icon = os.path.exists('dist/pack_icon.png')
+          embed = {'title': f'{name} {version} is ready' if ok else f'Build failed: {name} {tag}',
+                   'description': f'A new .mcaddon was released. [Release notes]({page})' if ok else f'The release workflow failed. [See the log]({run_url})',
+                   'color': 0x57F287 if ok else 0xED4245, 'fields': fields, 'footer': {'text': f'GitHub Actions · {repo}'}}
+          if has_icon: embed['thumbnail'] = {'url': 'attachment://pack_icon.png'}
+          payload = {'username': (os.environ.get('BOT_NAME') or 'MCAddon Studio')[:80], 'embeds': [embed],
+                     'allowed_mentions': {'parse': [], 'roles': [role] if ping else []}, 'attachments': []}
+          if re.match(r'^https://\S+$', os.environ.get('BOT_AVATAR') or ''): payload['avatar_url'] = os.environ['BOT_AVATAR']
+          if ping: payload['content'] = f'<@&{role}>'
+          cmd = ['curl', '-sS', '--max-time', '120', '--retry', '2', '--retry-delay', '3', '-o', '/dev/null', '-w', '%{http_code}', '-X', 'POST']
+          if has_icon:
+              payload['attachments'].append({'id': 0, 'filename': 'pack_icon.png'}); cmd += ['-F', 'files[0]=@dist/pack_icon.png;filename=pack_icon.png;type=image/png']
+          if attach:
+              payload['attachments'].append({'id': 1, 'filename': meta['file']}); cmd += ['-F', f"files[1]=@{path};filename={meta['file']}"]
+          os.makedirs('dist', exist_ok=True)
+          json.dump(payload, open('dist/payload.json', 'w'))
+          cmd += ['-F', 'payload_json=<dist/payload.json;type=application/json', hook + '?wait=true']
+          r = subprocess.run(cmd, capture_output=True, text=True)
+          code = r.stdout.strip()
+          if r.returncode != 0 or not code.startswith('2'):
+              print(f'::warning::Discord did not accept the message (HTTP {code or "no response"}). {r.stderr.strip()[:200]}')
+          else:
+              print(f'Discord notified ({state}).')
+          PY
